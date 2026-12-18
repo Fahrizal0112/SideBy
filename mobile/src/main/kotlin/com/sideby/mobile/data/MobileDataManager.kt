@@ -655,6 +655,77 @@ object MobileDataManager {
     }
 
     // ==========================================
+    // IMPOR RIWAYAT (dari berkas ekspor)
+    // ==========================================
+    /**
+     * Pakai kembali id perangkat lama (mis. HP baru yang memulihkan riwayat HP lamanya), supaya pesan lama
+     * tetap tampil di sisi yang benar. Data yang sudah ditulis dengan id sementara ikut dialihkan.
+     */
+    fun adoptDeviceId(context: Context, newId: String) = synchronized(statusLock) {
+        val old = getMyDeviceId(context)
+        if (newId.isBlank() || old == newId) return@synchronized
+        prefs(context).edit().putString("key_device_id", newId).apply()
+        saveChatMessages(context, getChatMessages(context).map { if (it.senderId == old) it.copy(senderId = newId) else it })
+        val rx = getPhotoReactions(context)
+        if (rx.any { it.senderId == old }) {
+            prefs(context).edit().putString(
+                getRoomKey(context, KEY_REACTIONS),
+                json.encodeToString(rx.map { if (it.senderId == old) it.copy(senderId = newId) else it })
+            ).apply()
+        }
+        val notes = getAnnivNotes(context)
+        if (notes.any { it.authorId == old }) {
+            saveAnnivNotes(context, notes.map { if (it.authorId == old) it.copy(authorId = newId) else it })
+        }
+        dataVersionCounter.incrementAndGet()
+    }
+
+    /** Tambah pesan yang belum ada (menurut id), sekali simpan. @return jumlah pesan baru. */
+    fun mergeChatMessages(context: Context, incoming: List<ChatMessage>): Int = synchronized(statusLock) {
+        val cur = getChatMessages(context)
+        val known = cur.map { it.id }.toHashSet()
+        val fresh = incoming.filter { known.add(it.id) }.map { it.copy(pending = false) }
+        if (fresh.isNotEmpty()) saveChatMessages(context, cur + fresh)
+        fresh.size
+    }
+
+    /** Gabungkan catatan aniversary: yang lebih baru menang, dan tanda "sudah dibuka" tidak pernah hilang. */
+    fun mergeImportedAnniv(context: Context, incoming: List<AnniversaryNote>): Int = synchronized(statusLock) {
+        var cur = getAnnivNotes(context)
+        var changed = 0
+        for (n in incoming) {
+            if (n.text.isBlank()) continue
+            val existing = cur.firstOrNull { it.year == n.year && it.authorId == n.authorId }
+            val merged = if (existing == null) n.copy(pending = false, receiptPending = false)
+            else existing.copy(
+                text = if (n.updatedAt > existing.updatedAt) n.text else existing.text,
+                updatedAt = maxOf(n.updatedAt, existing.updatedAt),
+                openedAt = maxOf(n.openedAt, existing.openedAt)
+            )
+            if (merged != existing) { cur = upsertAnniv(cur, merged); changed++ }
+        }
+        if (changed > 0) saveAnnivNotes(context, cur)
+        changed
+    }
+
+    fun mergeTogetherSessions(context: Context, incoming: List<TogetherSession>): Int = synchronized(statusLock) {
+        val cur = getTogetherSessions(context)
+        val known = cur.map { it.id }.toHashSet()
+        val fresh = incoming.filter { known.add(it.id) }
+        if (fresh.isNotEmpty()) saveTogetherSessions(context, (cur + fresh).sortedByDescending { it.startTimeMillis })
+        fresh.size
+    }
+
+    /** Tambah foto yang belum ada di galeri (gambarnya sudah disimpan sebagai berkas lebih dulu). */
+    fun mergeImportedGallery(context: Context, incoming: List<DailySnapshot>): Int = synchronized(statusLock) {
+        val cur = getSnapshotGallery(context)
+        val known = cur.map { it.id }.toHashSet()
+        val fresh = incoming.filter { PhotoStore.has(context, it.id) && known.add(it.id) }.map { it.copy(imageBase64 = null) }
+        if (fresh.isNotEmpty()) saveSnapshotGallery(context, cur + fresh)
+        fresh.size
+    }
+
+    // ==========================================
     // GANTI NAMA (nama sendiri + nama pasangan)
     // ==========================================
     fun getNamesUpdatedAt(context: Context): Long =

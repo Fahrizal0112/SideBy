@@ -32,6 +32,8 @@ import kotlinx.coroutines.launch
  */
 class SidebyBackgroundSyncService : Service() {
 
+    private var locationCallback: com.google.android.gms.location.LocationCallback? = null
+
     private val serviceJob = Job()
     private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
 
@@ -58,6 +60,8 @@ class SidebyBackgroundSyncService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startAsForeground()
+        // Izin lokasi bisa baru diberikan setelah layanan berjalan: pasang langganan lokasinya sekarang.
+        ensureLocationUpdates()
         return START_STICKY
     }
 
@@ -67,17 +71,39 @@ class SidebyBackgroundSyncService : Service() {
         val notification = NotificationHelper.getForegroundNotification(this, partnerName)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(
-                    NotificationHelper.NOTIFICATION_ID_FOREGROUND,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                )
-            } else {
-                startForeground(NotificationHelper.NOTIFICATION_ID_FOREGROUND, notification)
+            // Tipe "location" membuat layanan ini boleh membaca lokasi saat aplikasi ditutup. Hanya dipasang bila izin
+            // lokasi sudah diberikan (Android 14 menolak tipe ini tanpa izin); bila gagal, jatuh ke tipe sinkronisasi saja.
+            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            if (LocationHelper.hasLocationPermission(this)) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            try {
+                startForeground(NotificationHelper.NOTIFICATION_ID_FOREGROUND, notification, type)
+            } catch (e: Exception) {
+                try {
+                    startForeground(NotificationHelper.NOTIFICATION_ID_FOREGROUND, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                } catch (e2: Exception) {
+                    startForeground(NotificationHelper.NOTIFICATION_ID_FOREGROUND, notification)
+                }
             }
         } else {
             startForeground(NotificationHelper.NOTIFICATION_ID_FOREGROUND, notification)
+        }
+    }
+
+    /**
+     * Langganan lokasi terus-menerus dari layanan ini, bukan hanya saat layar aplikasi terbuka. Sebelumnya lokasi
+     * hanya diminta sesekali dan di latar belakang sering tidak dijawab, sehingga jarak baru diperbarui setelah
+     * aplikasi dibuka. Aman dipanggil berulang.
+     */
+    private fun ensureLocationUpdates() {
+        if (locationCallback != null) return
+        if (!LocationHelper.hasLocationPermission(applicationContext)) return
+        locationCallback = LocationHelper.startContinuousLocationUpdates(
+            applicationContext, intervalMs = 12_000L, minIntervalMs = 5_000L, minDistanceMeters = 5f
+        ) { lat, lon ->
+            serviceScope.launch {
+                LocationHelper.syncLocationAndProximity(applicationContext, lat, lon)
+                SidebyWidgetHelper.updateAllWidgets(applicationContext)
+            }
         }
     }
 
@@ -91,6 +117,7 @@ class SidebyBackgroundSyncService : Service() {
             }
         }
         serviceScope.launch {
+            var tick = 0
             while (isActive) {
                 try {
                     // 1. Ambil update terbaru dari pasangan sebagai jaring pengaman (jalan terpisah supaya
@@ -127,8 +154,11 @@ class SidebyBackgroundSyncService : Service() {
                     // 2. Baca baterai HP lokal dan kirim ke pasangan jika berubah
                     checkAndBroadcastBattery()
 
-                    // 3. Pantau koordinat GPS secara otomatis jika ada izin
-                    if (LocationHelper.hasLocationPermission(applicationContext)) {
+                    // 3. Lokasi: langganan terus-menerus (lihat ensureLocationUpdates); sebagai jaring pengaman,
+                    //    sekitar tiap menit juga minta satu lokasi segar.
+                    ensureLocationUpdates()
+                    tick++
+                    if (tick % 10 == 0 && LocationHelper.hasLocationPermission(applicationContext)) {
                         LocationHelper.requestCurrentLocation(applicationContext) { lat, lon ->
                             serviceScope.launch {
                                 LocationHelper.syncLocationAndProximity(applicationContext, lat, lon)
@@ -158,6 +188,8 @@ class SidebyBackgroundSyncService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        LocationHelper.stopLocationUpdates(applicationContext, locationCallback)
+        locationCallback = null
         try {
             unregisterReceiver(batteryReceiver)
         } catch (_: Exception) {}

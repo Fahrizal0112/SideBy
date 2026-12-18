@@ -30,6 +30,11 @@ object LocationHelper {
         return fine || coarse
     }
 
+    /** Izin "Izinkan sepanjang waktu": agar lokasi tetap terbaca saat aplikasi ditutup (Android 10 ke atas). */
+    fun hasBackgroundLocationPermission(context: Context): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(context, android.Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
+
     @SuppressLint("MissingPermission")
     fun requestCurrentLocation(context: Context, onLocationObtained: (Double, Double) -> Unit) {
         if (!hasLocationPermission(context)) return
@@ -54,14 +59,17 @@ object LocationHelper {
     @SuppressLint("MissingPermission")
     fun startContinuousLocationUpdates(
         context: Context,
+        intervalMs: Long = 5000L,
+        minIntervalMs: Long = 3000L,
+        minDistanceMeters: Float = 3f,
         onLocationUpdated: (Double, Double) -> Unit
     ): LocationCallback? {
         if (!hasLocationPermission(context)) return null
         return try {
             val fusedLocationClient = LocationServices.getFusedLocationProviderClient(context)
-            val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5000L)
-                .setMinUpdateIntervalMillis(3000L)
-                .setMinUpdateDistanceMeters(3f)
+            val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, intervalMs)
+                .setMinUpdateIntervalMillis(minIntervalMs)
+                .setMinUpdateDistanceMeters(minDistanceMeters)
                 .build()
 
             val callback = object : LocationCallback() {

@@ -278,12 +278,38 @@ class MainActivity : ComponentActivity() {
     private val navRequest = mutableStateOf<NavRequest?>(null)
     private var navSerial = 0
 
+    /** Berkas riwayat (zip) yang dibuka dengan Sideby; menunggu dikonfirmasi di layar utama. */
+    private val incomingImport = mutableStateOf<java.io.File?>(null)
+
+    private fun handleImportIntent(intent: Intent?) {
+        val uri: Uri? = when (intent?.action) {
+            Intent.ACTION_VIEW -> intent.data
+            Intent.ACTION_SEND -> if (android.os.Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                else @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            else -> null
+        }
+        if (uri == null) return
+        // Disalin segera ke cache: izin baca dari aplikasi pengirim bisa hilang saat layar ditutup.
+        Thread {
+            val f = try {
+                contentResolver.openInputStream(uri)?.let { com.sideby.mobile.util.HistoryTransfer.copyToCache(applicationContext, it) }
+            } catch (e: Exception) {
+                null
+            }
+            runOnUiThread {
+                if (f != null) incomingImport.value = f
+                else Toast.makeText(this, "Berkas tidak bisa dibuka", Toast.LENGTH_SHORT).show()
+            }
+        }.start()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         val photo = intent.getStringExtra(EXTRA_OPEN_PHOTO_ID)
         val tab = if (intent.hasExtra(EXTRA_OPEN_TAB)) intent.getIntExtra(EXTRA_OPEN_TAB, 0) else null
         if (photo != null || tab != null) navRequest.value = NavRequest(++navSerial, tab, photo)
+        handleImportIntent(intent)
     }
 
     companion object {
@@ -299,6 +325,8 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
         )
+
+        handleImportIntent(intent)
 
         if (MobileDataManager.isSetupCompleted(this)) {
             SidebyBackgroundSyncService.start(this)
@@ -327,6 +355,8 @@ class MainActivity : ComponentActivity() {
                         initialTab = intent?.getIntExtra(EXTRA_OPEN_TAB, 0) ?: 0,
                         initialPhotoId = intent?.getStringExtra(EXTRA_OPEN_PHOTO_ID),
                         navRequest = navRequest.value,
+                        importFile = incomingImport.value,
+                        onImportClosed = { incomingImport.value = null },
                         onResetSetup = {
                             MobileDataManager.resetCurrentRoom(context)
                             SidebyBackgroundSyncService.stop(context)
@@ -798,6 +828,8 @@ fun SidebyMainApp(
     initialTab: Int = 0,
     initialPhotoId: String? = null,
     navRequest: NavRequest? = null,
+    importFile: java.io.File? = null,
+    onImportClosed: () -> Unit = {},
     onResetSetup: () -> Unit
 ) {
     val context = LocalContext.current
@@ -862,6 +894,11 @@ fun SidebyMainApp(
     }
     val coroutineScope = rememberCoroutineScope()
 
+    var showBgLocationDialog by remember { mutableStateOf(false) }
+    val bgLocationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
+        // Layanan dimulai ulang supaya langsung memakai izin yang baru.
+        SidebyBackgroundSyncService.start(context)
+    }
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
@@ -871,8 +908,42 @@ fun SidebyMainApp(
                     LocationHelper.syncLocationAndProximity(context, lat, lon)
                 }
             }
+            // Agar jarak tetap diperbarui saat aplikasi ditutup, perlu "Izinkan sepanjang waktu".
+            // Ditawarkan paling sering sekali sehari, dan selalu bisa diaktifkan dari Setelan.
+            if (!LocationHelper.hasBackgroundLocationPermission(context)) {
+                val sp = context.getSharedPreferences("sideby_sync", Context.MODE_PRIVATE)
+                if (System.currentTimeMillis() - sp.getLong("bg_loc_prompt_at", 0L) > 24L * 3600_000L) {
+                    sp.edit().putLong("bg_loc_prompt_at", System.currentTimeMillis()).apply()
+                    showBgLocationDialog = true
+                }
+            }
         }
         SidebyBackgroundSyncService.start(context)
+    }
+
+    if (showBgLocationDialog) {
+        AlertDialog(
+            onDismissRequest = { showBgLocationDialog = false },
+            containerColor = SidebyColors.DialogSurface,
+            shape = RoundedCornerShape(30.dp),
+            title = { Text("Perbarui lokasi walau aplikasi ditutup", fontWeight = FontWeight.ExtraBold) },
+            text = {
+                Text(
+                    "Supaya jarak ke pasangan terus diperbarui tanpa harus membuka aplikasi, pilih \"Izinkan sepanjang waktu\" di halaman izin lokasi yang akan terbuka. Lokasi hanya dibagikan ke pasanganmu.",
+                    color = SidebyColors.TextMuted
+                )
+            },
+            confirmButton = {
+                GlassButton(
+                    onClick = {
+                        showBgLocationDialog = false
+                        bgLocationLauncher.launch(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                    },
+                    colors = GlassButtonDefaults.buttonColors(containerColor = SidebyColors.RosePrimary)
+                ) { Text("Lanjut", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = { GlassOutlinedButton(onClick = { showBgLocationDialog = false }) { Text("Nanti") } }
+        )
     }
 
     // Continuous Real-Time GPS Tracking Callback
@@ -923,6 +994,8 @@ fun SidebyMainApp(
         AuroraBackground()
         // Pop-up catatan aniversary (H-1: tulis catatan, hari H: buka catatan pasangan).
         AnniversaryPopups()
+        // Berkas riwayat yang dibuka dengan Sideby (mis. dari WhatsApp).
+        importFile?.let { HistoryImportDialog(it, onDismiss = onImportClosed) }
 
         Column(modifier = Modifier.fillMaxSize().imePadding()) {
             val myName by rememberMyName()
@@ -3666,6 +3739,19 @@ fun SettingsScreenTab(
     var showRename by remember { mutableStateOf(false) }
     var showRoleSwap by remember { mutableStateOf(false) }
     var showLeave by remember { mutableStateOf(false) }
+    var bgGranted by remember { mutableStateOf(LocationHelper.hasBackgroundLocationPermission(context)) }
+    val bgLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
+        bgGranted = LocationHelper.hasBackgroundLocationPermission(context)
+        SidebyBackgroundSyncService.start(context)
+    }
+    // Pengguna bisa mengubah izin lewat Setelan HP lalu kembali; periksa lagi secara berkala.
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(2000)
+            val now = LocationHelper.hasBackgroundLocationPermission(context)
+            if (now != bgGranted) bgGranted = now
+        }
+    }
     val config = remember(nameTick) { MobileDataManager.getRoomConfig(context) }
     // Nama yang diganti dari HP pasangan ikut tampil tanpa harus keluar-masuk Setelan.
     LaunchedEffect(Unit) {
@@ -3762,6 +3848,49 @@ fun SettingsScreenTab(
             border = BorderStroke(1.dp, SidebyColors.GlassBorder),
         ) {
             Column(modifier = Modifier.padding(22.dp)) {
+                Text("Lokasi saat aplikasi ditutup", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = SidebyColors.TextDeep)
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (bgGranted) "Aktif. Jarak ke pasangan terus diperbarui walau aplikasi ditutup."
+                    else "Belum aktif. Jarak hanya diperbarui saat aplikasi terbuka. Pilih \"Izinkan sepanjang waktu\" agar terus diperbarui.",
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    color = SidebyColors.TextMuted
+                )
+                if (!bgGranted) {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    GlassButton(
+                        onClick = {
+                            if (LocationHelper.hasLocationPermission(context)) {
+                                bgLauncher.launch(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                            } else {
+                                Toast.makeText(context, "Izinkan lokasi untuk Sideby dulu di Setelan HP", Toast.LENGTH_LONG).show()
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(24.dp),
+                        colors = GlassButtonDefaults.buttonColors(containerColor = SidebyColors.RosePrimary)
+                    ) { Text("Aktifkan", fontWeight = FontWeight.Bold) }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    "Kalau masih berhenti, di Setelan HP matikan penghemat baterai untuk Sideby (baterai: tanpa batasan).",
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    color = SidebyColors.TextSubtle
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        GlassSurface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(30.dp),
+            color = SidebyColors.CardSurface,
+            border = BorderStroke(1.dp, SidebyColors.GlassBorder),
+        ) {
+            Column(modifier = Modifier.padding(22.dp)) {
                 Text("Jam tangan Wear OS", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = SidebyColors.TextDeep)
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
@@ -3790,6 +3919,10 @@ fun SettingsScreenTab(
                 }
             }
         }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        HistoryTransferCard()
 
         Spacer(modifier = Modifier.height(16.dp))
 

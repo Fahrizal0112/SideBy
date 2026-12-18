@@ -12,8 +12,22 @@ android {
         applicationId = "com.sideby.mobile"
         minSdk = 26
         targetSdk = 34
-        versionCode = 28
-        versionName = "1.27"
+        versionCode = 30
+        versionName = "1.29"
+    }
+
+    // Kunci tanda tangan disimpan di folder sendiri (bukan ~/.android) supaya ikut dicadangkan dan tidak hilang lagi.
+    // Tanpa kunci yang sama, APK baru tidak bisa memperbarui aplikasi yang sudah terpasang.
+    val sidebyKeystore = file("${System.getProperty("user.home")}/Documents/Sideby-signing/debug.keystore")
+    if (sidebyKeystore.exists()) {
+        signingConfigs {
+            getByName("debug") {
+                storeFile = sidebyKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
     }
 
     buildTypes {
